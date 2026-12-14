@@ -31,8 +31,7 @@ function loadEnv() {
 }
 loadEnv();
 
-// User data config file for in-app saved settings
-function getUserConfigPath(): string {
+function getAppConfigDir(): string {
   const appData =
     process.env.APPDATA ||
     (process.platform === 'darwin'
@@ -46,7 +45,86 @@ function getUserConfigPath(): string {
       // ignore
     }
   }
-  return path.join(configDir, 'settings.json');
+  return configDir;
+}
+
+// User data config file for in-app saved settings
+function getUserConfigPath(): string {
+  return path.join(getAppConfigDir(), 'settings.json');
+}
+
+function getUsageFilePath(): string {
+  return path.join(getAppConfigDir(), 'usage.json');
+}
+
+interface DailyUsageRecord {
+  date: string;
+  requestsToday: number;
+  charsToday: number;
+}
+
+const minuteRequestTimestamps: number[] = [];
+
+function getTodayDateKey(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function loadDailyUsage(): DailyUsageRecord {
+  const today = getTodayDateKey();
+  try {
+    const filePath = getUsageFilePath();
+    if (fs.existsSync(filePath)) {
+      const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (data && data.date === today) {
+        return {
+          date: today,
+          requestsToday: Number(data.requestsToday) || 0,
+          charsToday: Number(data.charsToday) || 0,
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return { date: today, requestsToday: 0, charsToday: 0 };
+}
+
+function recordApiUsage(chars: number) {
+  const now = Date.now();
+  minuteRequestTimestamps.push(now);
+  while (minuteRequestTimestamps.length > 0 && now - minuteRequestTimestamps[0] > 60_000) {
+    minuteRequestTimestamps.shift();
+  }
+
+  const current = loadDailyUsage();
+  const updated: DailyUsageRecord = {
+    date: current.date,
+    requestsToday: current.requestsToday + 1,
+    charsToday: current.charsToday + Math.max(0, chars),
+  };
+
+  try {
+    fs.writeFileSync(getUsageFilePath(), JSON.stringify(updated, null, 2), 'utf8');
+  } catch {
+    // ignore persistence errors
+  }
+}
+
+function getUsageSnapshot() {
+  const now = Date.now();
+  while (minuteRequestTimestamps.length > 0 && now - minuteRequestTimestamps[0] > 60_000) {
+    minuteRequestTimestamps.shift();
+  }
+  const daily = loadDailyUsage();
+  return {
+    totalRequestsToday: daily.requestsToday,
+    totalCharsToday: daily.charsToday,
+    requestsThisMinute: minuteRequestTimestamps.length,
+  };
 }
 
 let inMemoryApiKey: string | null = null;
@@ -115,6 +193,319 @@ export function createGenAIClient(apiKey: string): GoogleGenAI {
   });
 }
 
+interface UsageErrorInfo {
+  totalRequestsToday: number;
+  totalCharsToday: number;
+  requestsThisMinute: number;
+  quotaLimit?: number;
+  quotaPeriod?: 'minute' | 'day' | 'unknown';
+  retryAfterSeconds?: number;
+  refreshAtIso?: string;
+  refreshLabel?: string;
+}
+
+interface FriendlyError {
+  status: number;
+  title: string;
+  message: string;
+  code: 'QUOTA_EXCEEDED' | 'AUTH_ERROR' | 'INVALID_INPUT' | 'SERVICE_UNAVAILABLE' | 'NETWORK_ERROR' | 'UNKNOWN';
+  usageInfo?: UsageErrorInfo;
+}
+
+function getNextPacificMidnight(): Date {
+  try {
+    const now = new Date();
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Los_Angeles',
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    }).formatToParts(now);
+
+    const getNum = (type: string) => Number(parts.find((p) => p.type === type)?.value || 0);
+    const hour = getNum('hour') % 24;
+    const minute = getNum('minute');
+    const second = getNum('second');
+    const msSinceMidnight = ((hour * 60 + minute) * 60 + second) * 1000;
+    const msUntilMidnight = 24 * 60 * 60 * 1000 - msSinceMidnight;
+    return new Date(now.getTime() + msUntilMidnight);
+  } catch {
+    return new Date(Date.now() + 24 * 60 * 60 * 1000);
+  }
+}
+
+function formatDurationShort(totalSeconds: number): string {
+  const secs = Math.max(1, Math.ceil(totalSeconds));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  const remSecs = secs % 60;
+  if (mins < 60) return remSecs > 0 ? `${mins}m ${remSecs}s` : `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+}
+
+function extractRawErrorDetails(error: any): {
+  status?: number;
+  message: string;
+  apiStatus?: string;
+  retryAfterSeconds?: number;
+  quotaLimit?: number;
+  quotaPeriod: 'minute' | 'day' | 'unknown';
+} {
+  const rawMessage = typeof error?.message === 'string' ? error.message : String(error || '');
+  let status: number | undefined =
+    typeof error?.status === 'number'
+      ? error.status
+      : typeof error?.code === 'number'
+        ? error.code
+        : undefined;
+  let message = rawMessage;
+  let apiStatus: string | undefined = typeof error?.status === 'string' ? error.status : undefined;
+  let retryAfterSeconds: number | undefined;
+  let quotaLimit: number | undefined;
+  let quotaText = rawMessage;
+
+  // @google/genai often embeds a JSON payload inside error.message
+  const jsonStart = rawMessage.indexOf('{');
+  if (jsonStart !== -1) {
+    try {
+      const parsed = JSON.parse(rawMessage.slice(jsonStart));
+      const inner = parsed?.error ?? parsed;
+      if (typeof inner?.code === 'number' && !status) status = inner.code;
+      if (typeof inner?.status === 'string') apiStatus = inner.status;
+      if (typeof inner?.message === 'string' && inner.message.trim()) {
+        message = inner.message.trim();
+      }
+      if (Array.isArray(inner?.details)) {
+        for (const detail of inner.details) {
+          if (typeof detail?.retryDelay === 'string') {
+            const match = detail.retryDelay.match(/([\d.]+)\s*s/i);
+            if (match) retryAfterSeconds = Math.ceil(Number(match[1]));
+          }
+          if (Array.isArray(detail?.violations)) {
+            for (const v of detail.violations) {
+              quotaText += ` ${v?.quotaId || ''} ${v?.quotaMetric || ''}`;
+              if (v?.quotaValue !== undefined && !Number.isNaN(Number(v.quotaValue))) {
+                quotaLimit = Number(v.quotaValue);
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore JSON parse failures and fall back to rawMessage
+    }
+  }
+
+  if (retryAfterSeconds === undefined) {
+    const retryMatch =
+      message.match(/retry in\s+([\d.]+)\s*s/i) ||
+      rawMessage.match(/"retryDelay"\s*:\s*"([\d.]+)s"/i);
+    if (retryMatch) retryAfterSeconds = Math.ceil(Number(retryMatch[1]));
+  }
+
+  if (quotaLimit === undefined) {
+    const limitMatch = message.match(/limit:\s*(\d+)/i);
+    if (limitMatch) quotaLimit = Number(limitMatch[1]);
+  }
+
+  const qLower = quotaText.toLowerCase();
+  let quotaPeriod: 'minute' | 'day' | 'unknown' = 'unknown';
+  if (qLower.includes('perday') || qLower.includes('per_day') || qLower.includes('per day') || qLower.includes('rpd')) {
+    quotaPeriod = 'day';
+  } else if (
+    qLower.includes('perminute') ||
+    qLower.includes('per_minute') ||
+    qLower.includes('per minute') ||
+    qLower.includes('rpm') ||
+    qLower.includes('tpm')
+  ) {
+    quotaPeriod = 'minute';
+  }
+
+  return { status, message, apiStatus, retryAfterSeconds, quotaLimit, quotaPeriod };
+}
+
+function formatGeminiError(error: any, fallbackMessage: string): FriendlyError {
+  const { status, message, apiStatus, retryAfterSeconds, quotaLimit, quotaPeriod } =
+    extractRawErrorDetails(error);
+  const lower = message.toLowerCase();
+
+  // 1. Quota / Rate Limit (429)
+  if (
+    status === 429 ||
+    apiStatus === 'RESOURCE_EXHAUSTED' ||
+    lower.includes('quota') ||
+    lower.includes('rate limit') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('too many requests')
+  ) {
+    const snapshot = getUsageSnapshot();
+    let effectiveRetrySecs = retryAfterSeconds;
+    let refreshDate: Date | undefined;
+    let refreshLabel: string | undefined;
+
+    if (effectiveRetrySecs && effectiveRetrySecs > 0) {
+      refreshDate = new Date(Date.now() + effectiveRetrySecs * 1000);
+      const timeStr = refreshDate.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+      refreshLabel = `In ${formatDurationShort(effectiveRetrySecs)} (at ${timeStr})`;
+    } else if (quotaPeriod === 'minute') {
+      effectiveRetrySecs = 60;
+      refreshDate = new Date(Date.now() + 60_000);
+      const timeStr = refreshDate.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+      refreshLabel = `In ~1m (around ${timeStr})`;
+    } else if (quotaPeriod === 'day') {
+      refreshDate = getNextPacificMidnight();
+      effectiveRetrySecs = Math.max(1, Math.ceil((refreshDate.getTime() - Date.now()) / 1000));
+      const timeStr = refreshDate.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+      refreshLabel = `Daily reset in ${formatDurationShort(effectiveRetrySecs)} (at ${timeStr})`;
+    } else {
+      refreshLabel = 'Check Google AI Studio for reset time';
+    }
+
+    const usageInfo: UsageErrorInfo = {
+      ...snapshot,
+      ...(quotaLimit !== undefined ? { quotaLimit } : {}),
+      quotaPeriod,
+      ...(effectiveRetrySecs !== undefined ? { retryAfterSeconds: effectiveRetrySecs } : {}),
+      ...(refreshDate ? { refreshAtIso: refreshDate.toISOString() } : {}),
+      refreshLabel,
+    };
+
+    if (lower.includes('billing') || lower.includes('free_tier') || quotaLimit === 0) {
+      return {
+        status: 429,
+        title: 'Usage Limit Reached',
+        message:
+          'Your Gemini API quota is exhausted or not enabled for this model. Check your plan and usage limits in Google AI Studio, or try again after the reset.',
+        code: 'QUOTA_EXCEEDED',
+        usageInfo,
+      };
+    }
+
+    const waitHint =
+      effectiveRetrySecs && effectiveRetrySecs > 0
+        ? `It will refresh ${refreshLabel?.toLowerCase()}.`
+        : 'Please wait a moment and try again, or check your usage limits in Google AI Studio.';
+
+    return {
+      status: 429,
+      title: 'Usage Limit Reached',
+      message: `You've hit the Gemini API usage limit. ${waitHint}`,
+      code: 'QUOTA_EXCEEDED',
+      usageInfo,
+    };
+  }
+
+  // 2. Authentication / API Key / Permission (401, 403)
+  if (
+    status === 401 ||
+    status === 403 ||
+    apiStatus === 'UNAUTHENTICATED' ||
+    apiStatus === 'PERMISSION_DENIED' ||
+    lower.includes('api key') ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('permission denied') ||
+    lower.includes('unauthenticated')
+  ) {
+    if (lower.includes('expired') || lower.includes('invalid') || lower.includes('not valid') || status === 401) {
+      return {
+        status: 401,
+        title: 'Invalid API Key',
+        message: 'Your Gemini API key appears to be invalid or expired. Please update your API key in Settings.',
+        code: 'AUTH_ERROR',
+      };
+    }
+    return {
+      status: 403,
+      title: 'Access Denied',
+      message:
+        'Your Gemini API key does not have permission to use this model. Please check your API key settings in Google AI Studio.',
+      code: 'AUTH_ERROR',
+    };
+  }
+
+  // 3. Input / Content / Safety (400)
+  if (
+    status === 400 ||
+    apiStatus === 'INVALID_ARGUMENT' ||
+    lower.includes('token') ||
+    lower.includes('too long') ||
+    lower.includes('safety') ||
+    lower.includes('blocked')
+  ) {
+    if (lower.includes('safety') || lower.includes('blocked') || lower.includes('prohibited')) {
+      return {
+        status: 400,
+        title: 'Content Not Allowed',
+        message: 'This text could not be processed because it triggered a safety filter. Try rephrasing it.',
+        code: 'INVALID_INPUT',
+      };
+    }
+    if (lower.includes('token') || lower.includes('too long') || lower.includes('exceeds')) {
+      return {
+        status: 400,
+        title: 'Text Too Long',
+        message: 'Your text is too long to synthesize at once. Try splitting it into shorter paragraphs.',
+        code: 'INVALID_INPUT',
+      };
+    }
+    return {
+      status: 400,
+      title: 'Invalid Request',
+      message: 'The request could not be processed. Please check your text and voice settings and try again.',
+      code: 'INVALID_INPUT',
+    };
+  }
+
+  // 4. Service Unavailable / Overloaded / Model Not Found (404, 500, 502, 503, 504)
+  if (
+    status === 404 ||
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    apiStatus === 'UNAVAILABLE' ||
+    apiStatus === 'DEADLINE_EXCEEDED' ||
+    lower.includes('overloaded') ||
+    lower.includes('unavailable') ||
+    lower.includes('timeout') ||
+    lower.includes('deadline')
+  ) {
+    return {
+      status: status && status >= 500 ? status : 503,
+      title: 'Service Temporarily Busy',
+      message: 'The Gemini speech service is temporarily busy or unavailable. Please wait a few seconds and try again.',
+      code: 'SERVICE_UNAVAILABLE',
+    };
+  }
+
+  // 5. Network / Connectivity
+  if (
+    lower.includes('enotfound') ||
+    lower.includes('econnrefused') ||
+    lower.includes('etimedout') ||
+    lower.includes('fetch failed') ||
+    lower.includes('network')
+  ) {
+    return {
+      status: 503,
+      title: 'Connection Error',
+      message: 'Could not reach Google Gemini servers. Please check your internet connection and try again.',
+      code: 'NETWORK_ERROR',
+    };
+  }
+
+  return {
+    status: 500,
+    title: 'Something Went Wrong',
+    message: fallbackMessage,
+    code: 'UNKNOWN',
+  };
+}
+
 export function createApp() {
   const app = express();
   app.use(express.json({ limit: '10mb' }));
@@ -166,9 +557,16 @@ export function createApp() {
       res.json({ success: true, message: 'Connected successfully.' });
     } catch (err: any) {
       console.error('API key test error:', err);
-      res.status(400).json({
+      const friendly = formatGeminiError(
+        err,
+        'Authentication failed. Please check your Gemini API key and try again.'
+      );
+      res.status(friendly.status).json({
         success: false,
-        error: err?.message || 'Authentication failed. Please check your Gemini API key.',
+        error: friendly.message,
+        errorTitle: friendly.title,
+        errorCode: friendly.code,
+        ...(friendly.usageInfo ? { usageInfo: friendly.usageInfo } : {}),
       });
     }
   });
@@ -193,6 +591,7 @@ export function createApp() {
 
       const ai = createGenAIClient(apiKey);
       const promptText = text.trim();
+      recordApiUsage(promptText.length);
       const contents: any[] = [
         {
           role: 'user',
@@ -222,7 +621,9 @@ export function createApp() {
         response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
       if (!base64Audio) {
         return res.status(502).json({
-          error: 'No audio data was returned by the speech model.',
+          error: 'No audio was returned for this text. Please try again or adjust your text.',
+          errorTitle: 'No Audio Generated',
+          errorCode: 'SERVICE_UNAVAILABLE',
         });
       }
 
@@ -232,8 +633,15 @@ export function createApp() {
       });
     } catch (error: any) {
       console.error('Error generating Sinhala audio:', error);
-      res.status(500).json({
-        error: error?.message || 'Failed to synthesize speech. Please try again.',
+      const friendly = formatGeminiError(
+        error,
+        'Could not generate speech right now. Please try again in a moment.'
+      );
+      res.status(friendly.status).json({
+        error: friendly.message,
+        errorTitle: friendly.title,
+        errorCode: friendly.code,
+        ...(friendly.usageInfo ? { usageInfo: friendly.usageInfo } : {}),
       });
     }
   });
@@ -257,6 +665,7 @@ export function createApp() {
       }
 
       const ai = createGenAIClient(apiKey);
+      recordApiUsage(text.trim().length);
       const response = await ai.models.generateContent({
         model: 'gemini-3.8-flash',
         contents: `You are an expert Sinhala linguist and transliteration engine.
@@ -275,7 +684,16 @@ ${text.trim()}`,
       res.json({ convertedText: converted });
     } catch (error: any) {
       console.error('Transliteration error:', error);
-      res.status(500).json({ error: error?.message || 'Failed to transliterate text.' });
+      const friendly = formatGeminiError(
+        error,
+        'Could not transliterate text right now. Please try again.'
+      );
+      res.status(friendly.status).json({
+        error: friendly.message,
+        errorTitle: friendly.title,
+        errorCode: friendly.code,
+        ...(friendly.usageInfo ? { usageInfo: friendly.usageInfo } : {}),
+      });
     }
   });
 

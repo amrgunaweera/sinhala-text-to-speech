@@ -25,7 +25,32 @@ import {
   Radio,
   User,
   Key,
+  X,
+  Clock,
+  Activity,
 } from 'lucide-react';
+
+interface UsageErrorInfo {
+  totalRequestsToday: number;
+  totalCharsToday: number;
+  requestsThisMinute: number;
+  quotaLimit?: number;
+  quotaPeriod?: 'minute' | 'day' | 'unknown';
+  retryAfterSeconds?: number;
+  refreshAtIso?: string;
+  refreshLabel?: string;
+}
+
+function formatCountdown(seconds: number): string {
+  if (seconds <= 0) return 'now';
+  if (seconds < 60) return `${seconds}s`;
+  const mins = Math.floor(seconds / 60);
+  const remSecs = seconds % 60;
+  if (mins < 60) return remSecs > 0 ? `${mins}m ${remSecs}s` : `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+}
 
 const STORAGE_KEY = 'sinhala_voice_studio_history_v1';
 
@@ -45,7 +70,30 @@ export default function App() {
   // Generation states
   const [isGenerating, setIsGenerating] = useState(false);
   const [isTransliterating, setIsTransliterating] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorInfo, setErrorInfo] = useState<{
+    title: string;
+    message: string;
+    code?: string;
+    usageInfo?: UsageErrorInfo;
+  } | null>(null);
+  const [countdownSeconds, setCountdownSeconds] = useState<number | null>(null);
+
+  useEffect(() => {
+    const refreshIso = errorInfo?.usageInfo?.refreshAtIso;
+    if (!refreshIso) {
+      setCountdownSeconds(null);
+      return;
+    }
+
+    const update = () => {
+      const diff = Math.ceil((new Date(refreshIso).getTime() - Date.now()) / 1000);
+      setCountdownSeconds(diff > 0 ? diff : 0);
+    };
+
+    update();
+    const timer = setInterval(update, 1000);
+    return () => clearInterval(timer);
+  }, [errorInfo?.usageInfo?.refreshAtIso]);
 
   // Audio outputs
   const [currentAudio, setCurrentAudio] = useState<{
@@ -158,7 +206,7 @@ export default function App() {
     }
 
     setIsTransliterating(true);
-    setErrorMessage(null);
+    setErrorInfo(null);
 
     try {
       const res = await fetch('/api/tts/singlish-to-sinhala', {
@@ -195,18 +243,25 @@ export default function App() {
   const handleGenerateAudio = async () => {
     const textToSpeak = inputText.trim();
     if (!textToSpeak) {
-      setErrorMessage('Please enter or type some Sinhala text to generate speech.');
+      setErrorInfo({
+        title: 'Text Required',
+        message: 'Please enter or type some Sinhala text to generate speech.',
+      });
       return;
     }
 
     if (!apiKey && !hasEnvKey) {
       setIsSettingsOpen(true);
-      setErrorMessage('Please enter your Gemini API key to enable speech generation.');
+      setErrorInfo({
+        title: 'API Key Required',
+        message: 'Please enter your Gemini API key to enable speech generation.',
+        code: 'AUTH_ERROR',
+      });
       return;
     }
 
     setIsGenerating(true);
-    setErrorMessage(null);
+    setErrorInfo(null);
 
     try {
       // Find style prompt
@@ -230,12 +285,20 @@ export default function App() {
 
       if (!res.ok) {
         const errorData = await res.json().catch(() => ({}));
-        throw new Error(errorData.error || `HTTP error ${res.status}`);
+        const err: any = new Error(
+          errorData.error || 'Could not generate speech right now. Please try again.'
+        );
+        err.title = errorData.errorTitle;
+        err.code = errorData.errorCode;
+        err.usageInfo = errorData.usageInfo;
+        throw err;
       }
 
       const data = await res.json();
       if (!data.audio) {
-        throw new Error('No audio returned by speech synthesis');
+        const err: any = new Error('No audio was returned for this text. Please try again.');
+        err.title = 'No Audio Generated';
+        throw err;
       }
 
       const clip: GeneratedClip = {
@@ -261,9 +324,20 @@ export default function App() {
       saveClips(updatedClips);
     } catch (err: any) {
       console.error('Audio generation failed:', err);
-      setErrorMessage(
-        err.message || 'Failed to generate audio. Please verify your connection or API key.'
-      );
+      const rawMsg = typeof err?.message === 'string' ? err.message : '';
+      const isNetworkFailure =
+        err instanceof TypeError ||
+        rawMsg.toLowerCase().includes('failed to fetch') ||
+        rawMsg.toLowerCase().includes('networkerror');
+
+      setErrorInfo({
+        title: isNetworkFailure ? 'Connection Problem' : err?.title || 'Synthesis Notice',
+        message: isNetworkFailure
+          ? 'Could not reach the local speech server. Please make sure the app is running and try again.'
+          : rawMsg || 'Could not generate speech right now. Please try again.',
+        code: err?.code,
+        usageInfo: err?.usageInfo,
+      });
     } finally {
       setIsGenerating(false);
     }
@@ -504,25 +578,82 @@ export default function App() {
           )}
 
           {/* Error Banner */}
-          {errorMessage && (
-            <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center justify-between gap-3">
+          {errorInfo && (
+            <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-start justify-between gap-3">
               <div className="flex items-start space-x-2.5">
                 <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
                 <div>
-                  <p className="font-medium">Synthesis Notice</p>
-                  <p className="text-[11px] text-rose-300/80 mt-0.5">{errorMessage}</p>
+                  <p className="font-semibold text-rose-200">{errorInfo.title}</p>
+                  <p className="text-[11px] text-rose-300/85 mt-0.5 leading-relaxed">{errorInfo.message}</p>
+                  {errorInfo.usageInfo && (
+                    <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]">
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900/70 border border-rose-500/20 text-slate-200">
+                        <Activity className="w-3 h-3 text-amber-400" />
+                        <span>
+                          Total usage today:{' '}
+                          <strong>{errorInfo.usageInfo.totalRequestsToday}</strong>{' '}
+                          {errorInfo.usageInfo.totalRequestsToday === 1 ? 'request' : 'requests'}
+                          {' · '}
+                          <strong>{errorInfo.usageInfo.totalCharsToday.toLocaleString()}</strong> chars
+                          {errorInfo.usageInfo.quotaLimit !== undefined && errorInfo.usageInfo.quotaLimit > 0 && (
+                            <>
+                              {' · '}
+                              Limit: <strong>{errorInfo.usageInfo.quotaLimit}</strong>
+                              {errorInfo.usageInfo.quotaPeriod === 'minute'
+                                ? '/min'
+                                : errorInfo.usageInfo.quotaPeriod === 'day'
+                                  ? '/day'
+                                  : ''}
+                            </>
+                          )}
+                        </span>
+                      </span>
+                      {(errorInfo.usageInfo.refreshLabel || countdownSeconds !== null) && (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900/70 border border-rose-500/20 text-slate-200">
+                          <Clock className="w-3 h-3 text-amber-400" />
+                          <span>
+                            {countdownSeconds === 0 ? (
+                              <strong className="text-emerald-300">Ready to retry now</strong>
+                            ) : countdownSeconds !== null && errorInfo.usageInfo.refreshAtIso ? (
+                              <>
+                                Refreshes in <strong>{formatCountdown(countdownSeconds)}</strong> (at{' '}
+                                {new Date(errorInfo.usageInfo.refreshAtIso).toLocaleTimeString([], {
+                                  hour: 'numeric',
+                                  minute: '2-digit',
+                                })}
+                                )
+                              </>
+                            ) : (
+                              <>Refreshes: {errorInfo.usageInfo.refreshLabel}</>
+                            )}
+                          </span>
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
-              {errorMessage.toLowerCase().includes('api key') && (
+              <div className="flex items-center gap-2 shrink-0">
+                {(errorInfo.code === 'AUTH_ERROR' ||
+                  errorInfo.message.toLowerCase().includes('api key')) && (
+                  <button
+                    type="button"
+                    onClick={() => setIsSettingsOpen(true)}
+                    className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer"
+                  >
+                    <Key className="w-3.5 h-3.5" />
+                    <span>Configure Key</span>
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => setIsSettingsOpen(true)}
-                  className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs shrink-0 flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer"
+                  onClick={() => setErrorInfo(null)}
+                  aria-label="Dismiss error"
+                  className="p-1 rounded-lg text-rose-300/70 hover:text-rose-200 hover:bg-rose-500/15 transition-colors cursor-pointer"
                 >
-                  <Key className="w-3.5 h-3.5" />
-                  <span>Configure Key</span>
+                  <X className="w-3.5 h-3.5" />
                 </button>
-              )}
+              </div>
             </div>
           )}
 

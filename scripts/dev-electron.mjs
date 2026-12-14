@@ -4,7 +4,7 @@ import path from 'path';
 import * as esbuild from 'esbuild';
 
 // Check if a port is responding
-function checkPort(port, host = '127.0.0.1', timeout = 500): Promise<boolean> {
+function checkPort(port, host = '127.0.0.1', timeout = 500) {
   return new Promise((resolve) => {
     const socket = new net.Socket();
     socket.setTimeout(timeout);
@@ -23,7 +23,7 @@ function checkPort(port, host = '127.0.0.1', timeout = 500): Promise<boolean> {
   });
 }
 
-async function waitForServer(port, maxAttempts = 30): Promise<boolean> {
+async function waitForServer(port, maxAttempts = 30) {
   for (let i = 0; i < maxAttempts; i++) {
     if (await checkPort(port)) return true;
     await new Promise((r) => setTimeout(r, 500));
