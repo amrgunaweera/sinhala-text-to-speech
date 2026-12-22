@@ -375,6 +375,9 @@ export function createGenAIClient(apiKey: string): GoogleGenAI {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
+      // Gemini TTS models and audio output are served from the v1beta API.
+      // Pin this so an SDK default change cannot route requests to v1.
+      apiVersion: 'v1beta',
       headers: {
         'User-Agent': 'sinhala-voice-studio-desktop',
       },
@@ -649,9 +652,19 @@ function formatGeminiError(error: any, fallbackMessage: string): FriendlyError {
     };
   }
 
-  // 4. Service Unavailable / Overloaded / Model Not Found (404, 500, 502, 503, 504)
+  // A 404 usually means the model or API endpoint is unavailable to this key.
+  // Keep the provider detail visible instead of reporting a temporary outage.
+  if (status === 404) {
+    return {
+      status: 404,
+      title: 'Gemini Model Not Available',
+      message: `Gemini could not find or grant access to the speech model. ${message}`,
+      code: 'MODEL_NOT_FOUND',
+    };
+  }
+
+  // 4. Service Unavailable / Overloaded (500, 502, 503, 504)
   if (
-    status === 404 ||
     status === 500 ||
     status === 502 ||
     status === 503 ||
@@ -751,8 +764,16 @@ export function createApp() {
 
       const client = createGenAIClient(apiKey);
       const response = await client.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: 'Reply with the word "OK"',
+        model: 'gemini-3.8-flash-lite-tts',
+        contents: 'Say OK.',
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: 'Kore' },
+            },
+          },
+        },
       });
 
       keyHealthMap.set(apiKey, {
@@ -760,10 +781,13 @@ export function createApp() {
         updatedAt: Date.now(),
       });
 
-      if (response && response.text) {
+      if (response?.candidates?.[0]?.content?.parts?.some((part) => part.inlineData?.data)) {
         return res.json({ success: true, message: 'API key is valid and connected!' });
       }
-      res.json({ success: true, message: 'Connected successfully.' });
+      return res.status(502).json({
+        success: false,
+        error: 'Gemini accepted the request but returned no audio. Please try again.',
+      });
     } catch (err: any) {
       console.error('API key test error:', err);
       const friendly = formatGeminiError(
@@ -790,7 +814,10 @@ export function createApp() {
       }
       res.status(friendly.status).json({
         success: false,
-        error: friendly.message,
+        // The friendly category can hide the cause (for example, model access
+        // restrictions reported as a generic 503). Include Google's detail so
+        // the Settings test can tell the user what actually failed.
+        error: `${friendly.message} Gemini response: ${extractRawErrorDetails(err).message}`,
         errorTitle: friendly.title,
         errorCode: friendly.code,
         ...(friendly.usageInfo ? { usageInfo: friendly.usageInfo } : {}),
