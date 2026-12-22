@@ -109,46 +109,62 @@ export default function App() {
   const [isPresetOpen, setIsPresetOpen] = useState(false);
   const [isKeyboardGuideOpen, setIsKeyboardGuideOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [apiKey, setApiKey] = useState('');
+  const [apiKeys, setApiKeys] = useState<string[]>([]);
   const [hasEnvKey, setHasEnvKey] = useState(false);
   const [copiedText, setCopiedText] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
-  // Sync API Key from localStorage & Server
+  // Sync API Keys from localStorage & Server
   useEffect(() => {
     try {
-      const storedKey = localStorage.getItem('sinhala_voice_studio_api_key');
-      if (storedKey) {
-        setApiKey(storedKey);
+      const storedList = localStorage.getItem('sinhala_voice_studio_api_keys');
+      if (storedList) {
+        const parsed = JSON.parse(storedList);
+        if (Array.isArray(parsed)) {
+          setApiKeys(parsed.filter((k): k is string => typeof k === 'string' && !!k.trim()));
+        }
+      } else {
+        const legacyKey = localStorage.getItem('sinhala_voice_studio_api_key');
+        if (legacyKey && legacyKey.trim()) {
+          const migrated = [legacyKey.trim()];
+          setApiKeys(migrated);
+          localStorage.setItem('sinhala_voice_studio_api_keys', JSON.stringify(migrated));
+        }
       }
     } catch {}
 
     fetch('/api/settings/status')
       .then((res) => res.json())
       .then((data) => {
-        if (data?.hasApiKey) {
+        if (data?.hasEnvKey !== undefined) {
+          setHasEnvKey(!!data.hasEnvKey);
+        } else if (data?.hasApiKey) {
           setHasEnvKey(true);
         }
       })
       .catch(() => {});
   }, []);
 
-  const handleSaveApiKey = async (newKey: string) => {
-    setApiKey(newKey);
+  const handleSaveApiKeys = async (newKeys: string[]) => {
+    setApiKeys(newKeys);
     try {
-      localStorage.setItem('sinhala_voice_studio_api_key', newKey);
+      localStorage.setItem('sinhala_voice_studio_api_keys', JSON.stringify(newKeys));
+      localStorage.setItem('sinhala_voice_studio_api_key', newKeys[0] || '');
     } catch {}
 
     try {
-      await fetch('/api/settings/save', {
+      const res = await fetch('/api/settings/save', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ apiKey: newKey }),
+        body: JSON.stringify({ apiKeys: newKeys }),
       });
-      setHasEnvKey(!!newKey);
+      const data = await res.json().catch(() => null);
+      if (data && typeof data.hasEnvKey === 'boolean') {
+        setHasEnvKey(data.hasEnvKey);
+      }
     } catch (e) {
-      console.error('Failed to sync API key with server', e);
+      console.error('Failed to sync API keys with server', e);
     }
   };
 
@@ -213,7 +229,7 @@ export default function App() {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(apiKey ? { 'x-gemini-api-key': apiKey } : {}),
+          ...(apiKeys.length > 0 ? { 'x-gemini-api-keys': JSON.stringify(apiKeys) } : {}),
         },
         body: JSON.stringify({ text: singlishText }),
       });
@@ -250,11 +266,11 @@ export default function App() {
       return;
     }
 
-    if (!apiKey && !hasEnvKey) {
+    if (apiKeys.length === 0 && !hasEnvKey) {
       setIsSettingsOpen(true);
       setErrorInfo({
         title: 'API Key Required',
-        message: 'Please enter your Gemini API key to enable speech generation.',
+        message: 'Please enter at least one Gemini API key to enable speech generation.',
         code: 'AUTH_ERROR',
       });
       return;
@@ -274,7 +290,7 @@ export default function App() {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(apiKey ? { 'x-gemini-api-key': apiKey } : {}),
+          ...(apiKeys.length > 0 ? { 'x-gemini-api-keys': JSON.stringify(apiKeys) } : {}),
         },
         body: JSON.stringify({
           text: textToSpeak,
@@ -394,7 +410,7 @@ export default function App() {
         historyCount={historyClips.length}
         onOpenKeyboardGuide={() => setIsKeyboardGuideOpen(true)}
         onOpenSettings={() => setIsSettingsOpen(true)}
-        hasApiKey={!!apiKey || hasEnvKey}
+        hasApiKey={apiKeys.length > 0 || hasEnvKey}
         statusText="Gemini 3.8 Flash Lite TTS (24kHz WAV)"
         isGenerating={isGenerating}
       />
@@ -851,8 +867,8 @@ export default function App() {
       <SettingsModal
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
-        apiKey={apiKey}
-        onSaveApiKey={handleSaveApiKey}
+        apiKeys={apiKeys}
+        onSaveApiKeys={handleSaveApiKeys}
         hasEnvKey={hasEnvKey}
       />
     </div>

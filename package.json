@@ -49,6 +49,7 @@
   "build": {
     "appId": "com.sinhalavoicestudio.app",
     "productName": "SinhalaVoice Studio",
+    "icon": "build/icon.ico",
     "directories": {
       "output": "release"
     },
@@ -58,6 +59,7 @@
     ],
     "asar": true,
     "win": {
+      "icon": "build/icon.ico",
       "target": [
         {
           "target": "portable",

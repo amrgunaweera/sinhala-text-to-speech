@@ -1,5 +1,6 @@
 import { app, BrowserWindow, shell } from 'electron';
 import path from 'path';
+import fs from 'fs';
 import net from 'net';
 import { fileURLToPath } from 'url';
 import { startServer } from '../server.js';
@@ -25,13 +26,24 @@ function getAvailablePort(startingPort = 3000): Promise<number> {
   });
 }
 
+function resolveAppIcon(): string | undefined {
+  const candidates = [
+    path.join(__dirname, '../dist/icon.png'),
+    path.join(__dirname, '../build/icon.png'),
+    path.join(process.cwd(), 'build/icon.png'),
+  ];
+  return candidates.find((p) => fs.existsSync(p));
+}
+
 async function createWindow(url: string) {
+  const iconPath = resolveAppIcon();
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 860,
     minWidth: 960,
     minHeight: 640,
     title: 'SinhalaVoice Studio',
+    ...(iconPath ? { icon: iconPath } : {}),
     backgroundColor: '#020617', // slate-950
     autoHideMenuBar: true,
     show: false,

@@ -127,30 +127,80 @@ function getUsageSnapshot() {
   };
 }
 
-let inMemoryApiKey: string | null = null;
+let inMemoryApiKeys: string[] = [];
+let activeWorkingKey: string | null = null;
 
-function loadSavedApiKey(): string | null {
+type KeyHealthStatus = 'untested' | 'working' | 'quota_exceeded' | 'invalid';
+
+interface KeyHealth {
+  status: KeyHealthStatus;
+  cooldownUntil?: number;
+  lastError?: string;
+  updatedAt: number;
+}
+
+const keyHealthMap = new Map<string, KeyHealth>();
+
+function normalizeKeyList(keys: unknown): string[] {
+  if (!Array.isArray(keys)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of keys) {
+    if (typeof item === 'string') {
+      const trimmed = item.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        result.push(trimmed);
+      }
+    }
+  }
+  return result;
+}
+
+function getEnvApiKeys(): string[] {
+  const raw = process.env.GEMINI_API_KEY || '';
+  return raw
+    .split(/[\r\n,]+/)
+    .map((k) => k.trim())
+    .filter(Boolean);
+}
+
+function loadSavedApiKeys(): string[] {
   try {
     const configPath = getUserConfigPath();
     if (fs.existsSync(configPath)) {
       const data = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-      if (data && typeof data.apiKey === 'string') {
-        return data.apiKey.trim();
+      if (data && Array.isArray(data.apiKeys)) {
+        return normalizeKeyList(data.apiKeys);
+      }
+      if (data && typeof data.apiKey === 'string' && data.apiKey.trim()) {
+        return [data.apiKey.trim()];
       }
     }
   } catch {
     // ignore
   }
-  return null;
+  return [];
 }
 
-function saveCustomApiKey(key: string) {
-  inMemoryApiKey = key.trim() || null;
+function saveCustomApiKeys(keys: string[]) {
+  inMemoryApiKeys = normalizeKeyList(keys);
+  if (activeWorkingKey && !inMemoryApiKeys.includes(activeWorkingKey)) {
+    activeWorkingKey = null;
+  }
   try {
     const configPath = getUserConfigPath();
     fs.writeFileSync(
       configPath,
-      JSON.stringify({ apiKey: inMemoryApiKey, updatedAt: new Date().toISOString() }, null, 2),
+      JSON.stringify(
+        {
+          apiKeys: inMemoryApiKeys,
+          apiKey: inMemoryApiKeys[0] || null,
+          updatedAt: new Date().toISOString(),
+        },
+        null,
+        2
+      ),
       'utf8'
     );
   } catch (err) {
@@ -158,20 +208,33 @@ function saveCustomApiKey(key: string) {
   }
 }
 
-inMemoryApiKey = loadSavedApiKey();
+inMemoryApiKeys = loadSavedApiKeys();
+
+export function getCandidateApiKeys(customKeys?: string[] | null, customSingleKey?: string | null): string[] {
+  const combined: string[] = [];
+  if (customSingleKey && customSingleKey.trim()) {
+    combined.push(customSingleKey.trim());
+  }
+  if (customKeys && customKeys.length > 0) {
+    combined.push(...customKeys);
+  } else if (inMemoryApiKeys.length > 0) {
+    combined.push(...inMemoryApiKeys);
+  }
+  combined.push(...getEnvApiKeys());
+  return normalizeKeyList(combined);
+}
 
 export function getActiveApiKey(customKey?: string | null): string | null {
-  if (customKey && customKey.trim()) return customKey.trim();
-  if (inMemoryApiKey && inMemoryApiKey.trim()) return inMemoryApiKey.trim();
-  if (process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim()) {
-    return process.env.GEMINI_API_KEY.trim();
+  const candidates = getCandidateApiKeys(null, customKey);
+  if (activeWorkingKey && candidates.includes(activeWorkingKey)) {
+    return activeWorkingKey;
   }
-  return null;
+  return candidates[0] || null;
 }
 
 export function getApiKeySource(): 'header' | 'in-app' | 'env' | 'none' {
-  if (inMemoryApiKey && inMemoryApiKey.trim()) return 'in-app';
-  if (process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim()) return 'env';
+  if (inMemoryApiKeys.length > 0) return 'in-app';
+  if (getEnvApiKeys().length > 0) return 'env';
   return 'none';
 }
 
@@ -180,6 +243,132 @@ export function getMaskedApiKey(key?: string | null): string {
   if (!active) return '';
   if (active.length <= 8) return '****';
   return `${active.substring(0, 4)}...${active.substring(active.length - 4)}`;
+}
+
+function parseHeaderApiKeys(req: express.Request): { keys: string[]; singleKey: string | null } {
+  let keys: string[] = [];
+  const headerList = req.headers['x-gemini-api-keys'];
+  if (typeof headerList === 'string' && headerList.trim()) {
+    try {
+      const parsed = JSON.parse(headerList);
+      keys = normalizeKeyList(parsed);
+    } catch {
+      keys = normalizeKeyList(headerList.split(','));
+    }
+  } else if (Array.isArray(req.body?.apiKeys)) {
+    keys = normalizeKeyList(req.body.apiKeys);
+  }
+
+  const singleHeader = req.headers['x-gemini-api-key'];
+  const singleKey =
+    (typeof singleHeader === 'string' && singleHeader.trim()) ||
+    (typeof req.body?.apiKey === 'string' && req.body.apiKey.trim()) ||
+    null;
+
+  return { keys, singleKey };
+}
+
+function orderKeysByHealth(keys: string[]): string[] {
+  const now = Date.now();
+  const ready: string[] = [];
+  const cooling: { key: string; until: number }[] = [];
+  const invalid: string[] = [];
+
+  for (const key of keys) {
+    const health = keyHealthMap.get(key);
+    if (!health || health.status === 'working' || health.status === 'untested') {
+      ready.push(key);
+    } else if (health.status === 'quota_exceeded') {
+      if (!health.cooldownUntil || health.cooldownUntil <= now) {
+        ready.push(key);
+      } else {
+        cooling.push({ key, until: health.cooldownUntil });
+      }
+    } else if (health.status === 'invalid') {
+      invalid.push(key);
+    }
+  }
+
+  if (activeWorkingKey) {
+    const idx = ready.indexOf(activeWorkingKey);
+    if (idx > 0) {
+      ready.splice(idx, 1);
+      ready.unshift(activeWorkingKey);
+    }
+  }
+
+  cooling.sort((a, b) => a.until - b.until);
+  return [...ready, ...cooling.map((c) => c.key), ...invalid];
+}
+
+async function executeWithKeyFailover<T>(
+  candidateKeys: string[],
+  fallbackErrorMessage: string,
+  task: (apiKey: string) => Promise<T>
+): Promise<{ result: T; usedKey: string; attempts: number }> {
+  const orderedKeys = orderKeysByHealth(candidateKeys);
+  let lastFriendly: FriendlyError | null = null;
+  let attempts = 0;
+
+  for (const key of orderedKeys) {
+    attempts++;
+    try {
+      const result = await task(key);
+      keyHealthMap.set(key, {
+        status: 'working',
+        updatedAt: Date.now(),
+      });
+      activeWorkingKey = key;
+      return { result, usedKey: key, attempts };
+    } catch (err: any) {
+      const friendly = formatGeminiError(err, fallbackErrorMessage);
+      lastFriendly = friendly;
+
+      if (friendly.code === 'QUOTA_EXCEEDED') {
+        const retrySecs = friendly.usageInfo?.retryAfterSeconds || 60;
+        keyHealthMap.set(key, {
+          status: 'quota_exceeded',
+          cooldownUntil: Date.now() + retrySecs * 1000,
+          lastError: friendly.message,
+          updatedAt: Date.now(),
+        });
+        if (activeWorkingKey === key) activeWorkingKey = null;
+        console.warn(
+          `API key ${getMaskedApiKey(key)} hit quota limit; trying next key if available.`
+        );
+        continue;
+      }
+
+      if (friendly.code === 'AUTH_ERROR') {
+        keyHealthMap.set(key, {
+          status: 'invalid',
+          lastError: friendly.message,
+          updatedAt: Date.now(),
+        });
+        if (activeWorkingKey === key) activeWorkingKey = null;
+        console.warn(
+          `API key ${getMaskedApiKey(key)} failed auth; trying next key if available.`
+        );
+        continue;
+      }
+
+      // Non-key errors (invalid input, network error, etc.) should not cycle keys
+      throw Object.assign(new Error(friendly.message), { friendly });
+    }
+  }
+
+  if (lastFriendly) {
+    const finalFriendly: FriendlyError =
+      orderedKeys.length > 1
+        ? {
+            ...lastFriendly,
+            message: `${lastFriendly.message} (Tried all ${orderedKeys.length} configured API keys.)`,
+          }
+        : lastFriendly;
+    throw Object.assign(new Error(finalFriendly.message), { friendly: finalFriendly });
+  }
+
+  throw new Error(fallbackErrorMessage);
 }
 
 export function createGenAIClient(apiKey: string): GoogleGenAI {
@@ -512,22 +701,38 @@ export function createApp() {
 
   // Settings APIs
   app.get('/api/settings/status', (_req, res) => {
+    const envKeys = getEnvApiKeys();
     const activeKey = getActiveApiKey();
     res.json({
       hasApiKey: !!activeKey,
+      hasEnvKey: envKeys.length > 0,
       source: getApiKeySource(),
       maskedKey: getMaskedApiKey(activeKey),
+      apiKeysCount: inMemoryApiKeys.length,
+      maskedKeys: inMemoryApiKeys.map((k) => ({
+        masked: getMaskedApiKey(k),
+        status: keyHealthMap.get(k)?.status || 'untested',
+        isActive: activeWorkingKey === k,
+      })),
     });
   });
 
   app.post('/api/settings/save', (req, res) => {
-    const { apiKey } = req.body;
-    saveCustomApiKey(typeof apiKey === 'string' ? apiKey : '');
+    const { apiKey, apiKeys } = req.body;
+    if (Array.isArray(apiKeys)) {
+      saveCustomApiKeys(apiKeys);
+    } else {
+      saveCustomApiKeys(typeof apiKey === 'string' && apiKey.trim() ? [apiKey] : []);
+    }
+    const envKeys = getEnvApiKeys();
+    const activeKey = getActiveApiKey();
     res.json({
       success: true,
-      hasApiKey: !!getActiveApiKey(),
+      hasApiKey: !!activeKey,
+      hasEnvKey: envKeys.length > 0,
       source: getApiKeySource(),
-      maskedKey: getMaskedApiKey(),
+      maskedKey: getMaskedApiKey(activeKey),
+      apiKeysCount: inMemoryApiKeys.length,
     });
   });
 
@@ -535,7 +740,7 @@ export function createApp() {
     try {
       const customKey =
         (req.headers['x-gemini-api-key'] as string) || req.body?.apiKey || null;
-      const apiKey = getActiveApiKey(customKey);
+      const apiKey = customKey?.trim() || getActiveApiKey();
 
       if (!apiKey) {
         return res.status(400).json({
@@ -545,10 +750,14 @@ export function createApp() {
       }
 
       const client = createGenAIClient(apiKey);
-      // Quick test with gemini-2.5-flash or gemini-3.8-flash
       const response = await client.models.generateContent({
         model: 'gemini-2.5-flash',
         contents: 'Reply with the word "OK"',
+      });
+
+      keyHealthMap.set(apiKey, {
+        status: 'working',
+        updatedAt: Date.now(),
       });
 
       if (response && response.text) {
@@ -561,6 +770,24 @@ export function createApp() {
         err,
         'Authentication failed. Please check your Gemini API key and try again.'
       );
+      const testedKey =
+        ((req.headers['x-gemini-api-key'] as string) || req.body?.apiKey || '').trim();
+      if (testedKey) {
+        if (friendly.code === 'QUOTA_EXCEEDED') {
+          keyHealthMap.set(testedKey, {
+            status: 'quota_exceeded',
+            cooldownUntil: Date.now() + (friendly.usageInfo?.retryAfterSeconds || 60) * 1000,
+            lastError: friendly.message,
+            updatedAt: Date.now(),
+          });
+        } else if (friendly.code === 'AUTH_ERROR') {
+          keyHealthMap.set(testedKey, {
+            status: 'invalid',
+            lastError: friendly.message,
+            updatedAt: Date.now(),
+          });
+        }
+      }
       res.status(friendly.status).json({
         success: false,
         error: friendly.message,
@@ -575,23 +802,21 @@ export function createApp() {
   app.post('/api/tts/generate', async (req, res) => {
     try {
       const { text, voiceName = 'Kore', style = '' } = req.body;
-      const customKey = (req.headers['x-gemini-api-key'] as string) || req.body?.apiKey;
-      const apiKey = getActiveApiKey(customKey);
+      const { keys, singleKey } = parseHeaderApiKeys(req);
+      const candidateKeys = getCandidateApiKeys(keys, singleKey);
 
       if (!text || typeof text !== 'string' || !text.trim()) {
         return res.status(400).json({ error: 'Text prompt is required.' });
       }
 
-      if (!apiKey) {
+      if (candidateKeys.length === 0) {
         return res.status(401).json({
           error:
             'Gemini API key is missing. Please click "Set API Key" in the top bar or provide GEMINI_API_KEY.',
         });
       }
 
-      const ai = createGenAIClient(apiKey);
       const promptText = text.trim();
-      recordApiUsage(promptText.length);
       const contents: any[] = [
         {
           role: 'user',
@@ -604,18 +829,27 @@ export function createApp() {
         },
       ];
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.8-flash-lite-tts',
-        contents,
-        config: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: voiceName || 'Kore' },
+      const { result: response, usedKey } = await executeWithKeyFailover(
+        candidateKeys,
+        'Could not generate speech right now. Please try again in a moment.',
+        async (apiKey) => {
+          const ai = createGenAIClient(apiKey);
+          return ai.models.generateContent({
+            model: 'gemini-3.8-flash-lite-tts',
+            contents,
+            config: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: voiceName || 'Kore' },
+                },
+              },
             },
-          },
-        },
-      });
+          });
+        }
+      );
+
+      recordApiUsage(promptText.length);
 
       const base64Audio =
         response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
@@ -630,13 +864,16 @@ export function createApp() {
       res.json({
         audio: base64Audio,
         mimeType: 'audio/wav',
+        usedKeyMasked: getMaskedApiKey(usedKey),
       });
     } catch (error: any) {
       console.error('Error generating Sinhala audio:', error);
-      const friendly = formatGeminiError(
-        error,
-        'Could not generate speech right now. Please try again in a moment.'
-      );
+      const friendly: FriendlyError =
+        error?.friendly ||
+        formatGeminiError(
+          error,
+          'Could not generate speech right now. Please try again in a moment.'
+        );
       res.status(friendly.status).json({
         error: friendly.message,
         errorTitle: friendly.title,
@@ -650,25 +887,29 @@ export function createApp() {
   app.post('/api/tts/singlish-to-sinhala', async (req, res) => {
     try {
       const { text } = req.body;
-      const customKey = (req.headers['x-gemini-api-key'] as string) || req.body?.apiKey;
-      const apiKey = getActiveApiKey(customKey);
+      const { keys, singleKey } = parseHeaderApiKeys(req);
+      const candidateKeys = getCandidateApiKeys(keys, singleKey);
 
       if (!text || typeof text !== 'string' || !text.trim()) {
         return res.status(400).json({ error: 'Text is required.' });
       }
 
-      if (!apiKey) {
+      if (candidateKeys.length === 0) {
         return res.status(401).json({
           error:
             'Gemini API key is missing. Please configure your key in Settings or in a .env file.',
         });
       }
 
-      const ai = createGenAIClient(apiKey);
-      recordApiUsage(text.trim().length);
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.8-flash',
-        contents: `You are an expert Sinhala linguist and transliteration engine.
+      const trimmedText = text.trim();
+      const { result: response } = await executeWithKeyFailover(
+        candidateKeys,
+        'Could not transliterate text right now. Please try again.',
+        async (apiKey) => {
+          const ai = createGenAIClient(apiKey);
+          return ai.models.generateContent({
+            model: 'gemini-3.8-flash',
+            contents: `You are an expert Sinhala linguist and transliteration engine.
 Convert the following romanized Singlish text into natural, accurate Sinhala script (Unicode).
 Rules:
 - Output ONLY the converted Sinhala text.
@@ -677,17 +918,23 @@ Rules:
 - If the text contains English technical terms, keep them phonetically natural in Sinhala or preserved as appropriate.
 
 Text to convert:
-${text.trim()}`,
-      });
+${trimmedText}`,
+          });
+        }
+      );
+
+      recordApiUsage(trimmedText.length);
 
       const converted = response.text?.trim() || text;
       res.json({ convertedText: converted });
     } catch (error: any) {
       console.error('Transliteration error:', error);
-      const friendly = formatGeminiError(
-        error,
-        'Could not transliterate text right now. Please try again.'
-      );
+      const friendly: FriendlyError =
+        error?.friendly ||
+        formatGeminiError(
+          error,
+          'Could not transliterate text right now. Please try again.'
+        );
       res.status(friendly.status).json({
         error: friendly.message,
         errorTitle: friendly.title,
